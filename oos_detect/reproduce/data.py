@@ -16,6 +16,8 @@ import random
 import re
 from typing import TYPE_CHECKING, Iterable
 
+from .integrity import file_sha256
+
 if TYPE_CHECKING:
     import torch
 
@@ -28,24 +30,23 @@ ORIGINAL_DATA = Path(__file__).resolve().parents[1] / "datasets/oos_eval/data/or
 SCHEMA_VERSION = 1
 
 
-def canonical_json(value: object) -> bytes:
+def prepared_json_bytes(value: object) -> bytes:
     """Return canonical UTF-8 JSON, including one final newline."""
     return (json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2,
                        allow_nan=False) + "\n").encode("utf-8")
 
 
+canonical_json = prepared_json_bytes
+
+
 def content_hash(value: object) -> str:
     """Hash a JSON value with the artifact serialization rules."""
-    return hashlib.sha256(canonical_json(value)).hexdigest()
+    return hashlib.sha256(prepared_json_bytes(value)).hexdigest()
 
 
 def file_hash(path: str | Path) -> str:
     """Return the SHA-256 hash of the exact source bytes."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return file_sha256(path)
 
 
 @dataclass(frozen=True)
@@ -418,7 +419,7 @@ def prepare_data(output_dir: str | Path, *,
                 "truncation": truncation, "embeddings": embedding_manifests or {},
                 "embedding_state": "declared" if embedding_manifests else "required-before-training",
                 "test_label_policy": "evaluation only; never optimization or checkpoint selection",
-                "files": {name: hashlib.sha256(canonical_json(value)).hexdigest() for name, value in sorted(files.items())}}
+                 "files": {name: hashlib.sha256(prepared_json_bytes(value)).hexdigest() for name, value in sorted(files.items())}}
     manifest["manifest_sha256"] = content_hash(manifest)
     if corpus.source_hashes != {name: file_hash(path) for name, path in corpus.source_paths.items()}:
         raise ValueError("Original sources changed during preparation")
@@ -427,7 +428,7 @@ def prepare_data(output_dir: str | Path, *,
     output.mkdir(parents=True, exist_ok=False)
     for name, value in sorted(files.items()):
         with (output / name).open("xb") as stream:
-            stream.write(canonical_json(value))
+            stream.write(prepared_json_bytes(value))
     with (output / "manifest.json").open("xb") as stream:
-        stream.write(canonical_json(manifest))
+        stream.write(prepared_json_bytes(manifest))
     return PreparedData(corpus, dmix, vocabs, manifest)

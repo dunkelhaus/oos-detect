@@ -1,6 +1,5 @@
 """Operational checkpoint timing, durable logs, and owned-file retention."""
 
-import hashlib
 import json
 import math
 import os
@@ -9,6 +8,22 @@ import re
 import shutil
 import tempfile
 import time
+
+from .integrity import file_sha256
+
+
+_GENERATOR_LOG_PHASES = frozenset({
+    "reconstruction", "auxiliary", "critic", "generator_wasserstein",
+    "generator_entropy", "dmix_reconstruction", "dmix_critic",
+})
+_CLASSIFIER_LOG_PHASE = "classifier_epoch"
+
+
+def _owns_log_record(record, stage):
+    """Require a generator serial so older or unrelated phase records survive."""
+    if stage == "generator":
+        return "boundary_serial" in record and record.get("phase") in _GENERATOR_LOG_PHASES
+    return record.get("phase") == _CLASSIFIER_LOG_PHASE
 
 
 def _atomic(path, text):
@@ -33,11 +48,7 @@ def sync_directory(path):
 
 
 def _digest(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return file_sha256(path)
 
 
 def reconcile_logs(directory, stage, serial, last_record=None):
@@ -51,10 +62,7 @@ def reconcile_logs(directory, stage, serial, last_record=None):
     kept, seen = [], set()
     for line in lines:
         record = json.loads(line)
-        owned = ("boundary_serial" in record and record.get("phase") in {
-                     "reconstruction", "auxiliary", "critic", "generator_wasserstein",
-                     "generator_entropy", "dmix_reconstruction", "dmix_critic"} if stage == "generator"
-                 else record.get("phase") == "classifier_epoch")
+        owned = _owns_log_record(record, stage)
         position = record.get("boundary_serial") if stage == "generator" else record.get("epoch")
         if owned and isinstance(position, int):
             if position > serial or position in seen:
@@ -72,8 +80,11 @@ class CheckpointPolicy:
     """Keep policy out of model compatibility. None preserves phase saves.
 
     ``on_checkpoint(output, checkpoint)`` receives two positional pathlib.Path values.
-    It runs on the training thread, with training paused, after the checkpoint,
-    phase log, references, bounded pruning, and completion summary are durable.
+    The caller saves the checkpoint and appends its phase log before publish().
+    For a final boundary, the caller writes the completion summary and publishes
+    again before notify_and_prune(). This keeps the summary in the final snapshot.
+    The callback runs on the training thread, with training paused, after these
+    files, policy references, and bounded pruning are durable.
     It may copy these files. It must not mutate files or training RNG state.
     Exceptions propagate with the local resume checkpoint already published.
     """
@@ -112,6 +123,11 @@ class CheckpointPolicy:
                 os.fsync(source.fileno())
 
     def publish(self, checkpoint, *, selected=None, final=None):
+        """Sync the saved checkpoint's directory, existing log, and existing summary.
+
+        Then save policy references and sync their directory. The caller must
+        write the log and any final summary first; this method creates neither.
+        """
         checkpoint = Path(checkpoint)
         sync_directory(checkpoint.parent)
         log = self.directory / "phases.jsonl"
@@ -130,6 +146,11 @@ class CheckpointPolicy:
         self.last_saved = time.monotonic()
 
     def notify_and_prune(self, checkpoint):
+        """Prune owned files and save the policy before the synchronous callback.
+
+        Call publish() first, including after writing a final completion summary,
+        because the callback can copy the whole run while training is paused.
+        """
         if self.retain:
             keep = set(self.state["references"].values())
             for name, digest in list(self.state["owned"].items()):

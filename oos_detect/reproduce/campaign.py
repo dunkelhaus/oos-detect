@@ -22,6 +22,15 @@ ORDER = tuple((experiment, seed) for seed in SEEDS for experiment in EXPERIMENTS
 FORMAT = "oos-detect-paper-campaign-v1"
 
 
+def _validate_request(experiment, seed, backup_seconds, checkpoint_seconds):
+    """Check both entry points before they create files or collect runtime data."""
+    if experiment not in EXPERIMENTS or type(seed) is not int or seed not in SEEDS:
+        raise ValueError("Select one supported experiment and a seed from 0 through 9.")
+    for name, value in (("backup_seconds", backup_seconds), ("checkpoint_seconds", checkpoint_seconds)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+
+
 def next_requested(experiment, seed):
     """Return the next request in seed-major order. Do not run it."""
     index = ORDER.index((experiment, seed)) + 1
@@ -105,8 +114,12 @@ class _Backups:
         try:
             manifest = backup.backup_run(self.run, self.destination, metadata=self.metadata)
         except Exception:
-            _log(self.run, "backup_failed", reason=reason,
-                 seconds=time.monotonic() - started)
+            try:
+                _log(self.run, "backup_failed", reason=reason,
+                     seconds=time.monotonic() - started)
+            except Exception:
+                # Logging can fail on the same storage, so preserve the backup error.
+                pass
             raise
         self.last = time.monotonic()
         _log(self.run, "backup_verified", reason=reason, seconds=self.last - started,
@@ -176,11 +189,7 @@ def _reject_links(run):
 def _run_experiment(*, experiment="MSP", seed=0, work_root, backup_root, embeddings,
                    backup_seconds=600, checkpoint_seconds=60, device="cuda:0"):
     """Prepare, resume, evaluate, and back up exactly one method and seed."""
-    if experiment not in EXPERIMENTS or type(seed) is not int or seed not in SEEDS:
-        raise ValueError("Select one supported experiment and a seed from 0 through 9.")
-    for name, value in (("backup_seconds", backup_seconds), ("checkpoint_seconds", checkpoint_seconds)):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-            raise ValueError(f"{name} must be finite and positive")
+    _validate_request(experiment, seed, backup_seconds, checkpoint_seconds)
     # Reuse the backup worker's mount checks; hard-linked checkpoints cannot use Drive.
     work = backup._local(work_root)
     run = work / experiment / f"seed-{seed}"
@@ -283,11 +292,7 @@ def _run_experiment(*, experiment="MSP", seed=0, work_root, backup_root, embeddi
 def run_experiment(*, experiment="MSP", seed=0, work_root, backup_root, embeddings,
                    backup_seconds=600, checkpoint_seconds=60, device="cuda:0"):
     """Refuse a second writer for the same local experiment and seed."""
-    if experiment not in EXPERIMENTS or type(seed) is not int or seed not in SEEDS:
-        raise ValueError("Select one supported experiment and a seed from 0 through 9.")
-    for name, value in (("backup_seconds", backup_seconds), ("checkpoint_seconds", checkpoint_seconds)):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-            raise ValueError(f"{name} must be finite and positive")
+    _validate_request(experiment, seed, backup_seconds, checkpoint_seconds)
     work = backup._local(work_root)
     work.mkdir(parents=True, exist_ok=True)
     lock_path = work / f".campaign-{experiment}-seed-{seed}.lock"

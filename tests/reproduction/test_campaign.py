@@ -1,6 +1,7 @@
 """Campaign I/O orchestration. Execute these tests only in the Colab runtime."""
 
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,7 +39,12 @@ def orchestration(monkeypatch, tmp_path):
         epochs = config.generator_epochs if output.name == "generator" else config.classifier_epochs
         output.mkdir(exist_ok=kwargs["resume"] is not None)
         (output / "checkpoints").mkdir(exist_ok=True)
-        checkpoint = output / "checkpoints" / f"boundary-{epochs:09d}.pt"
+        serial = epochs
+        if output.name == "generator":
+            prepared = campaign._read(kwargs["prepared"] / "manifest.json")
+            batches = math.ceil(prepared["splits"]["train"]["count"] / config.batch_size)
+            serial *= batches * len(campaign.pipeline.generator_phases(config))
+        checkpoint = output / "checkpoints" / f"boundary-{serial:09d}.pt"
         checkpoint.write_bytes(b"not a model: I/O fixture")
         campaign._write(output / "summary.json", {
             "complete": True, "completed_epochs": epochs, "checkpoint": str(checkpoint)})
@@ -131,6 +137,10 @@ def test_one_full_paper_run(orchestration, experiment):
     assert logs[-1]["reason"] == "campaign-complete" and logs[-1]["event"] == "backup_verified"
     assert all(row["bytes"] > 0 and row["seconds"] >= 0
                for row in logs if row["event"] == "backup_verified")
+    if uses_generator:
+        progress = [row for row in logs if row["event"] == "checkpoint" and row["stage"] == "generator"]
+        assert progress[-1]["completed_epochs"] == 80
+        assert progress[-1]["remaining_seconds"] == 0
 
 
 def test_completed_stages_are_not_retrained(orchestration):
@@ -230,6 +240,26 @@ def test_backup_failure_halts_without_claiming_completion(orchestration, monkeyp
     assert json.loads((run / "campaign.jsonl").read_text().splitlines()[-1])["event"] == "backup_failed"
 
 
+def test_backup_error_survives_failure_logging_error(orchestration, monkeypatch):
+    original = OSError("backup unavailable")
+    events = []
+
+    def fail_backup(*args, **kwargs):
+        raise original
+
+    def fail_log(run, event, **values):
+        events.append(event)
+        raise OSError("campaign log unavailable")
+
+    monkeypatch.setattr(campaign.backup, "backup_run", fail_backup)
+    monkeypatch.setattr(campaign, "_log", fail_log)
+    with pytest.raises(OSError, match="backup unavailable") as caught:
+        campaign.run_experiment(**orchestration.arguments)
+    assert caught.value is original
+    assert events == ["backup_failed"]
+    assert not (orchestration.arguments["work_root"] / "MSP/seed-0/completed.json").exists()
+
+
 def test_checkpoint_backup_first_then_interval(orchestration, monkeypatch):
     from oos_detect.reproduce.config import paper_config
 
@@ -298,12 +328,23 @@ def test_cli_defaults_to_one_msp_seed_zero(monkeypatch, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["auto_advance"] is False
 
 
-@pytest.mark.parametrize("arguments", [{"seed": 10}, {"seed": -1}, {"experiment": "all"},
-                                       {"backup_seconds": 0}, {"checkpoint_seconds": float("nan")}])
-def test_invalid_request_has_no_side_effects(orchestration, arguments):
+@pytest.mark.parametrize("entrypoint", [campaign.run_experiment, campaign._run_experiment])
+@pytest.mark.parametrize("arguments", [
+    {"seed": 10}, {"seed": -1}, {"seed": True}, {"seed": False}, {"experiment": "all"},
+    *({name: value} for name in ("backup_seconds", "checkpoint_seconds")
+      for value in (0, -1, True, "60", float("inf"), float("nan"))),
+])
+def test_invalid_request_has_no_side_effects(orchestration, arguments, entrypoint, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Request validation must precede path and runtime access")
+
+    monkeypatch.setattr(campaign.backup, "_local", forbidden)
+    monkeypatch.setattr(campaign, "collect_identity", forbidden)
     with pytest.raises(ValueError):
-        campaign.run_experiment(**orchestration.arguments, **arguments)
+        entrypoint(**orchestration.arguments, **arguments)
     assert not orchestration.arguments["work_root"].exists()
+    assert not orchestration.arguments["backup_root"].exists()
+    assert orchestration.calls == []
 
 
 def test_drive_work_root_is_rejected(orchestration):

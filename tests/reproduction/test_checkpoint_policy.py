@@ -42,9 +42,12 @@ def test_pruning_is_owned_hash_checked_and_precedes_callback(tmp_path):
     seen = []
 
     def callback(output, current):
-        references = json.loads((output / "checkpoint-policy.json").read_text())["references"]
+        saved_policy = json.loads((output / "checkpoint-policy.json").read_text())
+        assert saved_policy == bounded.state
+        references = saved_policy["references"]
         assert current.is_file()
         assert references["latest"] == current.name
+        assert first.name not in saved_policy["owned"]
         seen.append({path.name for path in current.parent.iterdir()})
 
     bounded = policy.CheckpointPolicy(tmp_path, retain=True, callback=callback)
@@ -105,6 +108,34 @@ def test_reconcile_refuses_malformed_data_without_replacing_it(tmp_path):
     with pytest.raises(json.JSONDecodeError):
         policy.reconcile_logs(tmp_path, "generator", 1)
     assert path.read_text() == "not JSON\n"
+
+
+@pytest.mark.parametrize("phase", [
+    "reconstruction", "auxiliary", "critic", "generator_wasserstein",
+    "generator_entropy", "dmix_reconstruction", "dmix_critic",
+])
+def test_reconcile_generator_ownership_requires_phase_and_serial(tmp_path, phase):
+    preserved = (
+        f'{{ "phase": "{phase}", "epoch": 99 }}\n'
+        '{ "phase": "user-note", "boundary_serial": 99 }\n'
+        '{ "phase": "classifier_epoch", "epoch": 99 }\n'
+    )
+    owned = json.dumps({"phase": phase, "boundary_serial": 99}) + "\n"
+    path = tmp_path / "phases.jsonl"
+    path.write_text(preserved + owned)
+    policy.reconcile_logs(tmp_path, "generator", 1)
+    assert path.read_text() == preserved
+
+
+def test_reconcile_classifier_preserves_generator_and_unrelated_records(tmp_path):
+    preserved = (
+        '{ "phase": "critic", "boundary_serial": 99 }\n'
+        '{ "phase": "user-note", "epoch": 99 }\n'
+    )
+    path = tmp_path / "phases.jsonl"
+    path.write_text(preserved + '{"phase":"classifier_epoch","epoch":99}\n')
+    policy.reconcile_logs(tmp_path, "classifier", 1)
+    assert path.read_text() == preserved
 
 
 def test_space_guard_first_and_previous_size(tmp_path, monkeypatch):

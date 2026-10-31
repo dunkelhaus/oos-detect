@@ -13,6 +13,8 @@ import time
 import uuid
 import zlib
 
+from .integrity import file_sha256
+
 
 _FORMAT = "oos-detect-backup-v1"
 _GENERATION = re.compile(r"oos-backup-([0-9a-f]{64})-([0-9]{20})-([0-9a-f]{32})")
@@ -26,8 +28,7 @@ def _json(value):
 
 
 def _hash(path):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    return file_sha256(path)
 
 
 def _local(path):

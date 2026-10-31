@@ -13,32 +13,38 @@ import tempfile
 import numpy as np
 import torch
 
+from .integrity import file_sha256
 from .runtime import require_cuda
 
 
 STREAMS = ("prepare", "initialization", "loader", "perturbation", "generation", "evaluation")
 
 
-def canonical_json(value):
+def compact_json_text(value):
+    """Return sorted Unicode JSON text without indentation or a final newline.
+
+    Run fingerprints use these UTF-8 bytes. Prepared data uses a separate,
+    indented byte protocol, so changing serializers would change artifact IDs.
+    """
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+canonical_json = compact_json_text
+
+
 def fingerprint(value):
-    return hashlib.sha256(canonical_json(value).encode()).hexdigest()
+    return hashlib.sha256(compact_json_text(value).encode()).hexdigest()
 
 
 def file_hash(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    """Return the SHA-256 digest of the stored file without re-encoding it."""
+    return file_sha256(path)
 
 
 def write_json(path, value):
     """Write a new JSON file; never replace an existing artifact."""
     with Path(path).open("x", encoding="utf-8") as target:
-        target.write(canonical_json(value) + "\n")
+        target.write(compact_json_text(value) + "\n")
 
 
 def derived_seed(seed, stream):
@@ -99,7 +105,7 @@ def create_run(directory, config, data_hash, embedding_hash, repository, device=
 
 def log_phase(directory, record):
     """Append finite JSON diagnostics without an online service."""
-    line = canonical_json(record)
+    line = compact_json_text(record)
     with (Path(directory) / "phases.jsonl").open("a", encoding="utf-8") as output:
         output.write(line + "\n")
 
@@ -119,7 +125,13 @@ class Boundary:
 
 def save_checkpoint(path, *, models, optimizers, generators, boundary,
                     compatibility_hash, temperature, policy_baseline, extra=None):
-    """Save all training state. The destination must not already exist."""
+    """Save all training state. The destination must not already exist.
+
+    Sync file contents before publishing the hard link. The caller must then
+    append the phase log and use CheckpointPolicy.publish() to sync the directory
+    and policy references. Write and publish any final summary before notifying
+    the callback, since it can copy the run at that boundary.
+    """
     if temperature <= 0:
         raise ValueError("Checkpoint temperature must be positive.")
     state = {

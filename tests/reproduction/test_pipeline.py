@@ -152,9 +152,22 @@ def test_bounded_generator_logs_resume_and_callback(prepared, tmp_path):
     config = smoke_config()
     output = tmp_path / "bounded"
     snapshots = []
+    completed_snapshots = []
 
     def snapshot(run, checkpoint):
         assert run == output and checkpoint.is_file()
+        saved_policy = json.loads((run / "checkpoint-policy.json").read_text())
+        references = saved_policy["references"]
+        assert references["latest"] == checkpoint.name
+        assert saved_policy["owned"][checkpoint.name] == file_hash(checkpoint)
+        complete = "final" in references
+        assert (run / "summary.json").exists() == complete
+        if complete:
+            summary = json.loads((run / "summary.json").read_text())
+            assert summary["complete"] is True
+            assert summary["completed_epochs"] == config.generator_epochs
+            assert references["final"] == checkpoint.name
+        completed_snapshots.append(complete)
         logs = [json.loads(line) for line in (run / "phases.jsonl").read_text().splitlines()]
         assert logs[-1]["checkpoint"] == checkpoint.name
         assert len(list((run / "checkpoints").glob("boundary-*.pt"))) == 1
@@ -177,6 +190,7 @@ def test_bounded_generator_logs_resume_and_callback(prepared, tmp_path):
     logs = [json.loads(line) for line in log.read_text().splitlines()]
     assert [row["boundary_serial"] for row in logs] == list(range(1, final["phase_boundaries"] + 1))
     assert len(snapshots) == 2 and (output / "summary.json").is_file()
+    assert completed_snapshots == [False, True]
     continuous = pipeline.train_generator(prepared=prepared, output=tmp_path / "continuous-bounded",
                                           config=config, seed=0)
     actual, expected = _load(final["checkpoint"]), _load(continuous["checkpoint"])
@@ -184,15 +198,38 @@ def test_bounded_generator_logs_resume_and_callback(prepared, tmp_path):
         _assert_tree(actual[section], expected[section])
 
 
-def test_classifier_retention_preserves_evaluation(prepared, tmp_path):
+def test_classifier_retention_preserves_evaluation(prepared, tmp_path, monkeypatch):
+    from oos_detect.reproduce.checkpoint_policy import CheckpointPolicy
+
     require_cuda()
     config = replace(smoke_config("MSP"), classifier_epochs=3)
     output = tmp_path / "bounded-classifier"
     calls = []
+    completed_snapshots = []
+    publication_order = []
+    publish = CheckpointPolicy.publish
+
+    def observe_publish(policy, checkpoint, **references):
+        publish(policy, checkpoint, **references)
+        publication_order.append(("publish", (policy.directory / "summary.json").exists()))
+
+    monkeypatch.setattr(CheckpointPolicy, "publish", observe_publish)
 
     def snapshot(run, checkpoint):
-        references = json.loads((run / "checkpoint-policy.json").read_text())["references"]
+        saved_policy = json.loads((run / "checkpoint-policy.json").read_text())
+        references = saved_policy["references"]
         assert checkpoint.name == references["latest"]
+        assert saved_policy["owned"][checkpoint.name] == file_hash(checkpoint)
+        complete = "final" in references
+        assert (run / "summary.json").exists() == complete
+        publication_order.append(("callback", complete))
+        if complete:
+            summary = json.loads((run / "summary.json").read_text())
+            assert summary["complete"] is True
+            assert summary["completed_epochs"] == config.classifier_epochs
+            assert references["final"] == checkpoint.name
+            assert references["selected"] == (run / summary["selected_checkpoint"]).name
+        completed_snapshots.append(complete)
         assert len(list((run / "checkpoints").glob("boundary-*.pt"))) <= 3
         assert all((run / "checkpoints" / name).is_file() for name in references.values())
         calls.append(checkpoint)
@@ -201,6 +238,8 @@ def test_classifier_retention_preserves_evaluation(prepared, tmp_path):
                                        checkpoint_interval_seconds=60, retain_checkpoints=True,
                                        on_checkpoint=snapshot)
     assert len(calls) == 3
+    assert completed_snapshots == [False, False, True]
+    assert publication_order[-3:] == [("publish", False), ("publish", True), ("callback", True)]
     assert (output / result["selected_checkpoint"]).is_file()
     assert (output / result["final_checkpoint"]).is_file()
     pipeline.evaluate(prepared=prepared, classifier_run=output, output=tmp_path / "bounded-evaluation",

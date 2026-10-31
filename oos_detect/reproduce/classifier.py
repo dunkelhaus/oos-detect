@@ -289,8 +289,11 @@ class FinalClassifierTrainer:
     """
 
     def __init__(self, config: ClassifierConfig, vocabulary: Vocabulary,
-                 embeddings: EmbeddingResult | None = None):
+                 embeddings: EmbeddingResult | None = None, *,
+                 generated_encodings: Mapping[str, Sequence[int]] | None = None):
+        """Use saved generated-token IDs when supplied; encode other text normally."""
         self.config, self.vocabulary = config, vocabulary
+        self.generated_encodings = dict(generated_encodings or {})
         self.model = build_final_classifier(config, vocabulary, embeddings)
         self.device = self.model.embedding.weight.device
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=config.learning_rate, capturable=True)
@@ -330,6 +333,11 @@ class FinalClassifierTrainer:
         self.selected_state = {key: value.detach().clone() for key, value in saved.items()}
 
     def _encode(self, records):
+        mapped = self.generated_encodings
+        if mapped and all(row.id in mapped for row in records):
+            return torch.tensor([mapped[row.id] for row in records], device=self.device, dtype=torch.long)
+        if any(row.id in mapped for row in records):
+            raise ValueError("Generated and original records cannot share an encoding batch")
         return torch.tensor([encode_text(row.text, self.vocabulary, max_length=self.config.max_length).ids
                              for row in records], dtype=torch.long, device=self.device)
 

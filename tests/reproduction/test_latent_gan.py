@@ -223,6 +223,22 @@ def test_nonfinite_and_wrong_optimizer_fail_before_updates():
         critic_step(generator, critic, gen_optimizer, torch.randn(4, 2, device="cuda"))
 
 
+def test_duplicate_optimizer_parameters_are_rejected_before_updates():
+    from types import SimpleNamespace
+
+    generator, critic = models()
+    parameters = list(critic.parameters())
+    optimizer = SimpleNamespace(param_groups=[{"params": parameters + parameters[:1]}])
+    before = snapshot(critic)
+    real = torch.randn(4, 2, device="cuda")
+
+    with pytest.raises(ValueError, match="Optimizer"):
+        critic_step(generator, critic, optimizer, real)
+
+    assert unchanged(critic, before)
+    assert all(parameter.grad is None for parameter in critic.parameters())
+
+
 def test_cuda_rng_repeats_noise_without_hardcoded_index():
     generator, _ = models()
     device = next(generator.parameters()).device

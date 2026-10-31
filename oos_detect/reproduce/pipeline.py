@@ -242,13 +242,9 @@ class BoundaryBatches:
 
 def generator_phases(config):
     """Ordered separate optimizer steps, including every configured repeat."""
-    phases = ["reconstruction", "auxiliary"]
-    phases += [f"critic:{i}" for i in range(config.critic_iterations)]
-    phases += ["generator_wasserstein", "generator_entropy"]
-    if config.mode == "aepog":
-        phases += [f"dmix_reconstruction:{i}" for i in range(config.dmix_reconstruction_iterations)]
-        phases += [f"dmix_critic:{i}" for i in range(config.dmix_critic_iterations)]
-    return tuple(phases)
+    from pseudo_ood_generation.trainer import ordered_phases
+
+    return ordered_phases(config)
 
 
 def _build_generator(prepared, config, embeddings=None):
@@ -267,6 +263,37 @@ def _encode(rows, vocabulary, config):
 
     return torch.tensor([encode_text(row.text, vocabulary, max_length=config.max_length).ids
                          for row in rows], device=config.device, dtype=torch.long)
+
+
+def _restore_generator_boundary(restored, trainer, config, phases, loaders, train_size):
+    """Check the saved next phase and loader cursors before another update."""
+    from .state import Boundary
+
+    saved = restored["extra"]
+    trainer.load_state_dict(saved["trainer"], restore_optimizers=False)
+    epoch, batch, phase_index, serial = (saved[name] for name in ("epoch", "batch", "phase_index", "serial"))
+    current = saved["current_batches"]
+    batches_per_epoch = math.ceil(train_size / config.batch_size)
+    if (any(type(value) is not int for value in (epoch, batch, phase_index, serial))
+            or not 0 <= epoch <= config.generator_epochs
+            or not 0 <= batch < batches_per_epoch or not 0 <= phase_index < len(phases)
+            or serial != (epoch * batches_per_epoch + batch) * len(phases) + phase_index
+            or (epoch == config.generator_epochs and (batch != 0 or phase_index != 0))
+            or bool(current) != (phase_index != 0)
+            or (current and set(current) != set(loaders))):
+        raise ValueError("Incompatible generator phase/epoch/loader position")
+    if (restored["boundary"] != Boundary(epoch, batch, "complete" if epoch == config.generator_epochs else phases[phase_index])
+            or restored["temperature"] != trainer.temperature
+            or restored["policy_baseline"] != trainer.baseline):
+        raise ValueError("Generator boundary, schedule, or policy baseline mismatch")
+    for name, loader in loaders.items():
+        loader.load_state_dict(saved["loaders"][name])
+        if current:
+            ids = current[name]
+            if (not ids or any(type(index) is not int or not 0 <= index < loader.size for index in ids)
+                    or ids != loader.order[max(0, loader.position - len(ids)):loader.position]):
+                raise ValueError("Saved current batch does not match its loader cursor")
+    return epoch, batch, phase_index, serial, current
 
 
 def train_generator(*, prepared, output, config, seed, embedding_path=None, resume=None,
@@ -320,29 +347,8 @@ def train_generator(*, prepared, output, config, seed, embedding_path=None, resu
     if resume is not None:
         restored = restore_checkpoint(resume, **arguments, device=config.device)
         saved = restored["extra"]
-        trainer.load_state_dict(saved["trainer"])
-        epoch, batch, phase_index, serial = (saved[name] for name in ("epoch", "batch", "phase_index", "serial"))
-        current = saved["current_batches"]
-        batches_per_epoch = math.ceil(len(train) / config.batch_size)
-        if (any(type(value) is not int for value in (epoch, batch, phase_index, serial))
-                or not 0 <= epoch <= config.generator_epochs
-                or not 0 <= batch < batches_per_epoch or not 0 <= phase_index < len(phases)
-                or serial != (epoch * batches_per_epoch + batch) * len(phases) + phase_index
-                or (epoch == config.generator_epochs and (batch != 0 or phase_index != 0))
-                or bool(current) != (phase_index != 0)
-                or (current and set(current) != set(loaders))):
-            raise ValueError("Incompatible generator phase/epoch/loader position")
-        if (restored["boundary"] != Boundary(epoch, batch, "complete" if epoch == config.generator_epochs else phases[phase_index])
-                or restored["temperature"] != trainer.temperature
-                or restored["policy_baseline"] != trainer.baseline):
-            raise ValueError("Generator boundary, schedule, or policy baseline mismatch")
-        for name, loader in loaders.items():
-            loader.load_state_dict(saved["loaders"][name])
-            if current:
-                ids = current[name]
-                if (not ids or any(type(index) is not int or not 0 <= index < loader.size for index in ids)
-                        or ids != loader.order[max(0, loader.position - len(ids)):loader.position]):
-                    raise ValueError("Saved current batch does not match its loader cursor")
+        epoch, batch, phase_index, serial, current = _restore_generator_boundary(
+            restored, trainer, config, phases, loaders, len(train))
         checkpoint = output / "checkpoints" / Path(resume).name
         reconcile_logs(output, "generator", serial, saved.get("phase_log"))
     completed_here = 0
@@ -351,26 +357,14 @@ def train_generator(*, prepared, output, config, seed, embedding_path=None, resu
         if not current:
             current = {name: loader.take() for name, loader in loaders.items()}
         ind = tokens[current["ind"]]
-        phase = phases[phase_index].split(":")[0]
+        phase = phases[phase_index]
         rng = streams["training_noise"]
         torch.cuda.synchronize(ind.device)
         phase_started = time.perf_counter()
-        if phase == "reconstruction":
-            record = trainer.reconstruction_step(ind, rng=rng)
-        elif phase == "auxiliary":
-            record = trainer.auxiliary_step(ind, labels[current["ind"]], rng=rng)
-        elif phase == "critic":
-            record = trainer.critic_step(ind, rng=rng)
-        elif phase == "generator_wasserstein":
-            record = trainer.generator_wasserstein_step(len(ind), rng=rng)
-        elif phase == "generator_entropy":
-            record = trainer.generator_entropy_step(len(ind), rng=rng)
-        elif phase == "dmix_reconstruction":
-            record = trainer.reconstruction_step(dmix_tokens[current["dmix"]], dmix=True, rng=rng)
-        elif phase == "dmix_critic":
-            record = trainer.critic_step(dmix_tokens[current["dmix"]], dmix=True, rng=rng)
-        else:
-            raise ValueError(f"Unknown phase: {phase}")
+        record = trainer.run_phase(
+            phase, ind, labels[current["ind"]] if phase == "auxiliary" else None,
+            dmix_tokens=dmix_tokens[current["dmix"]] if phase.startswith("dmix_") else None,
+            rng=rng)
         torch.cuda.synchronize(ind.device)
         record["seconds"] = time.perf_counter() - phase_started
         phase_index += 1
@@ -568,15 +562,8 @@ def train_classifier(*, prepared, output, config, seed, embedding_path=None,
     manifest = _run(output, config, seed, prepared, metadata, embedding_hash,
                     "train-classifier", resume, inputs)
 
-    class ArtifactClassifierTrainer(FinalClassifierTrainer):
-        def _encode(self, records):
-            if mapped and all(row.id in mapped for row in records):
-                return torch.tensor([mapped[row.id] for row in records], device=self.device, dtype=torch.long)
-            if any(row.id in mapped for row in records):
-                raise ValueError("Generated and original records cannot share an encoding batch")
-            return super()._encode(records)
-
-    trainer = ArtifactClassifierTrainer(settings, prepared.classifier, embeddings["classifier"])
+    trainer = FinalClassifierTrainer(settings, prepared.classifier, embeddings["classifier"],
+                                     generated_encodings=mapped)
     streams.update({f"classifier_{name}": rng for name, rng in trainer.generators.items()})
     output = Path(output)
     arguments = dict(models={"classifier": trainer.model}, optimizers={"classifier": trainer.optimizer},
